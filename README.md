@@ -22,8 +22,8 @@ The crates are not on crates.io. Take them by git tag, each on its own:
 
 ```toml
 [dependencies]
-fundament-core = { git = "https://github.com/haltingdev/fundament", tag = "v0.6.0" }
-fundament-db = { git = "https://github.com/haltingdev/fundament", tag = "v0.6.0" }
+fundament-core = { git = "https://github.com/haltingdev/fundament", tag = "v0.7.0" }
+fundament-db = { git = "https://github.com/haltingdev/fundament", tag = "v0.7.0" }
 ```
 
 The examples below are compiled by the tests.
