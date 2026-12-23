@@ -86,8 +86,17 @@ enum Kind {
 
 type Key = (Kind, String);
 
-/// Long input is stored as its hash, so a key has a bounded size.
+/// Long input is stored as its hash, so a key has a bounded size. A subject counts without its case and the space
+/// around it: "A@x.org " is the account "a@x.org", and must not get attempts of its own.
 fn key(kind: Kind, text: &str) -> Key {
+    let folded;
+    let text = match kind {
+        Kind::Subject => {
+            folded = text.trim().to_lowercase();
+            folded.as_str()
+        }
+        Kind::Client => text,
+    };
     (kind, if text.len() <= 128 { text.to_string() } else { format!("sha256:{}", hex::encode(Sha256::digest(text))) })
 }
 
@@ -485,6 +494,16 @@ mod tests {
             a.cancel();
         }
         assert!(t.blocked_for_at("blocked@x", "9.9.9.9", t0 + Duration::from_secs(2)) > Duration::ZERO);
+    }
+
+    #[test]
+    fn spellings_of_one_subject_share_its_attempts() {
+        let t = SignInThrottle::default();
+        for (i, spelling) in ["a@x.org", "A@x.org", " a@X.ORG", "a@x.org ", "\tA@X.org"].into_iter().enumerate() {
+            t.fail(spelling, &format!("10.0.0.{i}"));
+        }
+        assert!(t.attempt("a@x.Org", "9.9.9.9").is_err());
+        assert!(t.attempt("b@x.org", "9.9.9.9").is_ok());
     }
 
     #[test]

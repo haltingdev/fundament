@@ -98,7 +98,7 @@ pub fn sniff(head: &[u8]) -> String {
 }
 
 /// Does the content fit the declared type? A coarse check, so that HTML does not pass as an image. Office
-/// formats: ZIP (OOXML, ODF) or OLE (old), without telling them apart; HEIC passes with any content.
+/// formats: ZIP (OOXML, ODF) or OLE (old), without telling them apart.
 ///
 /// Types it doesn't know (HTML and SVG among them) never fit. Send files with `X-Content-Type-Options: nosniff`.
 pub fn content_matches(head: &[u8], content_type: &str) -> bool {
@@ -110,7 +110,7 @@ pub fn content_matches(head: &[u8], content_type: &str) -> bool {
         "image/webp" => starts(&[0x52, 0x49, 0x46, 0x46]) && head.get(8) == Some(&0x57) && head.get(9) == Some(&0x45),
         "application/pdf" => starts(&[0x25, 0x50, 0x44, 0x46]),
         "text/plain" | "text/csv" => !head[..head.len().min(1024)].contains(&0),
-        "image/heic" => true,
+        "image/heic" | "image/heif" => is_heif(head),
         "application/zip" => starts(ZIP),
         t if is_office(t) => starts(ZIP) || starts(&[0xd0, 0xcf, 0x11, 0xe0]),
         _ => false,
@@ -118,6 +118,12 @@ pub fn content_matches(head: &[u8], content_type: &str) -> bool {
 }
 
 const ZIP: &[u8] = &[0x50, 0x4b, 0x03, 0x04];
+
+/// An ISO media file (`ftyp` box first) whose main brand is one of HEIF's.
+fn is_heif(head: &[u8]) -> bool {
+    const BRANDS: [&[u8; 4]; 10] = [b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"hevm", b"hevs", b"mif1", b"msf1"];
+    head.get(4..8) == Some(b"ftyp") && head.get(8..12).is_some_and(|brand| BRANDS.iter().any(|b| brand == *b))
+}
 
 /// Microsoft Office (old and new) and OpenDocument.
 fn is_office(content_type: &str) -> bool {
@@ -129,6 +135,15 @@ fn is_office(content_type: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heic_is_checked_too() {
+        let heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic";
+        assert!(content_matches(heic, "image/heic") && content_matches(b"\0\0\0\x18ftypmif1\0\0\0\0", "image/heif"));
+        assert!(!content_matches(b"<html><script>alert(1)</script>", "image/heic"));
+        assert!(!content_matches(b"\0\0\0\x18ftypisom\0\0\0\0", "image/heic"), "a video is not a picture");
+        assert!(!content_matches(b"", "image/heic"));
+    }
 
     #[test]
     fn sniffing_and_matching() {

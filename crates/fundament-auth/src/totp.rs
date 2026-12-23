@@ -67,15 +67,20 @@ pub fn code(secret: &[u8], step: i64) -> String {
     format!("{:06}", n % 10u32.pow(DIGITS))
 }
 
+/// The shortest secret [`verify`] accepts, in bytes: 80 bits, the shortest that authenticator apps hand out.
+/// [`new_secret`] makes 20 bytes.
+pub const MIN_SECRET_LEN: usize = 10;
+
 /// Check `code` against a base32 secret at `now_s`, one step either way. Returns the matching step to store,
-/// or `None`. Steps up to and including `last_step` are refused, and so is an empty secret.
+/// or `None`. Steps up to and including `last_step` are refused, and so is a secret shorter than
+/// [`MIN_SECRET_LEN`] bytes.
 pub fn verify(secret_b32: &str, code_in: &str, now_s: i64, last_step: Option<i64>) -> Option<i64> {
     let code_in = code_in.trim();
     if !crate::token::is_code_shaped(code_in) {
         return None;
     }
-    // With an empty secret anyone could compute the codes
-    let secret = base32_decode(secret_b32).filter(|s| !s.is_empty())?;
+    // With an empty secret anyone could compute the codes, and a short one can be tried out
+    let secret = base32_decode(secret_b32).filter(|s| s.len() >= MIN_SECRET_LEN)?;
     let current = step_at(now_s);
     (current - 1..=current + 1)
         .filter(|s| last_step.is_none_or(|l| *s > l))
@@ -132,6 +137,9 @@ mod tests {
         assert_eq!(verify(&secret, "28708", 59, None), None);
         assert_eq!(verify("not base32!", "287082", 59, None), None);
         assert_eq!(verify("", &code(b"", 1), 59, None), None, "an empty secret matches nothing");
+        let (short, enough) = (base32_encode(b"123456789"), base32_encode(b"1234567890"));
+        assert_eq!(verify(&short, &code(b"123456789", 1), 59, None), None, "nor does a short one");
+        assert_eq!(verify(&enough, &code(b"1234567890", 1), 59, None), Some(1));
         assert_eq!(base32_decode(&new_secret()).unwrap().len(), 20);
     }
 

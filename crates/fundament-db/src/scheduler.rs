@@ -31,6 +31,9 @@ pub type JobError = Box<dyn std::error::Error + Send + Sync>;
 type JobFuture = Pin<Box<dyn Future<Output = Result<(), JobError>> + Send>>;
 type JobFn = Arc<dyn Fn() -> JobFuture + Send + Sync>;
 
+/// Intervals shorter than this (zero among them) are taken as this.
+pub const SHORTEST_INTERVAL: Duration = Duration::from_millis(1);
+
 /// A named job with its interval.
 #[derive(Clone)]
 pub struct Job {
@@ -184,7 +187,8 @@ impl Scheduler {
         let mut loops = self.inner.loops.lock().expect("scheduler loops");
         for (i, job) in self.inner.jobs.iter().enumerate() {
             let this = self.clone();
-            let every = job.every;
+            // a timer with no interval panics, and would take the job with it unnoticed
+            let every = job.every.max(SHORTEST_INTERVAL);
             loops.spawn(async move {
                 let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -195,7 +199,7 @@ impl Scheduler {
             });
         }
         let this = self.clone();
-        let renew = self.inner.renew_every;
+        let renew = self.inner.renew_every.max(SHORTEST_INTERVAL);
         loops.spawn(async move {
             let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + renew, renew);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -432,6 +436,26 @@ mod tests {
         assert!(runs.load(Ordering::SeqCst) > 2);
         assert!(s.status().failing.is_empty());
         assert!(s.inner.running.lock().unwrap().len() <= 1, "finished runs are not kept");
+        s.stop(Duration::from_secs(1)).await;
+    }
+
+    /// An interval of zero used to panic the job's timer; the job then never ran again and nothing said so
+    #[tokio::test]
+    async fn an_interval_of_zero_does_not_end_the_job() {
+        let pool = pool().await;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let r = runs.clone();
+        let job = Job::new("often", Duration::ZERO, move || {
+            let r = r.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+        let s = Scheduler::new(pool, lease("a"), Duration::ZERO, vec![job]);
+        s.start().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(runs.load(Ordering::SeqCst) > 3 && s.status().leader);
         s.stop(Duration::from_secs(1)).await;
     }
 

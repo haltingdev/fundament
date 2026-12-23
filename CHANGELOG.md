@@ -17,12 +17,16 @@ After a security review. No signature changed; what behaves differently is marke
 - `drizzle`: a migration older than the latest applied one that never ran is logged as a warning;
   `Migrations::skipped` lists them.
 - `open`: waits when another process is switching a new file to WAL, instead of "database is locked".
-- `scheduler`: a holder that cannot renew its lease stops running jobs when the lease ends.
+- `scheduler`: a holder that cannot renew its lease stops running jobs when the lease ends. An interval of zero
+  no longer ends a job's timer.
 
 ### fundament-auth
 
 - `throttle`: filling the throttle with new keys no longer resets anybody's count or lifts a block. Keys dropped for
   the cap are remembered by their highest count; until their windows end, a key without an entry starts from it.
+- `throttle`: **changed** a subject counts without its case and the space around it, so spellings of one address
+  share its attempts.
+- `totp`: **changed** `verify` refuses secrets shorter than 10 bytes (`MIN_SECRET_LEN`).
 - `cookie`: one other cookie with a non-ASCII value no longer hides the session cookie. **changed** `set` writes
   an empty value for a token that could add cookie attributes.
 - `password`: **changed** `needs_rehash` also says yes to a hash with less memory than the format (N = 2^13).
@@ -41,6 +45,8 @@ After a security review. No signature changed; what behaves differently is marke
 ### fundament-files
 
 - `store`: **changed** an object recorded as written with a key (`KeyHint::Key`) is never read without one.
+- `upload`: **changed** `content_matches` checks `image/heic` (and now knows `image/heif`) by the file's brand;
+  before, any content passed as HEIC.
 - `crypto`: the key id read from a file is escaped and shortened in the error text.
 
 ## 0.6.0
