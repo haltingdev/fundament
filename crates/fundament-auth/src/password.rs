@@ -43,9 +43,20 @@ struct Cost {
 }
 
 impl Cost {
-    /// Time in units of 2^14 blocks, i.e. of one `V1` hash, rounded up.
+    /// Time in whole units of 2^14 blocks, i.e. of one `V1` hash. Rounded down: half a hash is not a hash, neither
+    /// for the question whether to replace it nor for the time still to spend.
     fn units(self) -> u32 {
-        ((1u32 << self.log_n) * self.p).div_ceil(1 << 14)
+        self.blocks() >> 14
+    }
+
+    /// Time in blocks, N * p.
+    fn blocks(self) -> u32 {
+        (1u32 << self.log_n) * self.p
+    }
+
+    /// Less memory or less time than `other`.
+    fn weaker_than(self, other: Self) -> bool {
+        self.log_n < other.log_n || self.blocks() < other.blocks()
     }
 }
 
@@ -136,10 +147,11 @@ pub fn verify(password: &str, stored: &str) -> bool {
     Stored::parse(stored).is_some_and(|s| s.matches(password))
 }
 
-/// Whether `stored` is weaker than a new hash in `format` would be, so that it should be replaced after a good
-/// sign-in. Never asks for a stronger hash to be replaced by a weaker one.
+/// Whether `stored` is weaker than a new hash in `format` would be (less memory or less time, as hashes brought in
+/// from elsewhere can be), so that it should be replaced after a good sign-in. Never asks for a stronger hash to be
+/// replaced by a weaker one.
 pub fn needs_rehash(stored: &str, format: Format) -> bool {
-    Stored::parse(stored).is_none_or(|s| s.cost.units() < format.cost().units())
+    Stored::parse(stored).is_none_or(|s| s.cost.weaker_than(format.cost()))
 }
 
 /// A hash that no password matches in practice, to check against with [`verify`] when the account doesn't exist, so a
@@ -367,6 +379,11 @@ mod tests {
         assert!(needs_rehash(NODE_VECTOR, Format::V2) && !needs_rehash(V2_VECTOR, Format::V2) && !needs_rehash(V2_OTHER, Format::V2));
         assert!(!needs_rehash(NODE_VECTOR, Format::V1) && !needs_rehash(V2_VECTOR, Format::V1), "never back to a weaker one");
         assert!(needs_rehash("", Format::V1));
+        // brought in from elsewhere: half the memory, also where p makes up for the time
+        let salt_hash = V2_VECTOR.rsplitn(3, '$').collect::<Vec<_>>();
+        let weak = |params: &str| format!("$scrypt${params}${}${}", salt_hash[1], salt_hash[0]);
+        assert!(needs_rehash(&weak("ln=13,r=8,p=1"), Format::V1) && needs_rehash(&weak("ln=13,r=8,p=10"), Format::V2));
+        assert!(needs_rehash(&weak("ln=13,r=8,p=2"), Format::V1), "enough time, too little memory");
     }
 
     #[test]

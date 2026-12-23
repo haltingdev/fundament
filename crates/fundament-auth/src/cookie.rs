@@ -94,7 +94,12 @@ impl SessionCookie {
     }
 
     /// The `Set-Cookie` value for `token`.
+    ///
+    /// A token with characters that cannot be in a cookie value (`;`, `,`, `"`, `\`, spaces, control and non-ASCII
+    /// characters) is written as an empty value: it could add attributes of its own, and no session matches an
+    /// empty token. Tokens from [`crate::token::random`] are always fine.
     pub fn set(&self, token: &str, expiry: Expiry) -> String {
+        let token = if token.bytes().all(is_cookie_octet) { token } else { "" };
         let mut out = format!("{}={token}", self.wire_name());
         if let Expiry::MaxAge(s) = expiry {
             out.push_str(&format!("; Max-Age={s}"));
@@ -130,9 +135,10 @@ impl SessionCookie {
             headers
                 .get_all(COOKIE)
                 .iter()
-                .filter_map(|v| v.to_str().ok())
-                .flat_map(|v| v.split(';'))
-                .filter_map(|kv| kv.trim().split_once('='))
+                // As bytes: one other cookie with a non-ASCII value (which a sibling subdomain can set) must not
+                // hide the session cookie in the same header line
+                .flat_map(|v| v.as_bytes().split(|b| *b == b';'))
+                .filter_map(|kv| std::str::from_utf8(kv).ok()?.trim().split_once('='))
                 .find(|(k, _)| *k == name)
                 .map(|(_, v)| v.to_string())
                 .filter(|v| !v.is_empty())
@@ -147,10 +153,37 @@ impl SessionCookie {
     }
 }
 
+/// A byte that may be in a cookie value (RFC 6265, `cookie-octet`).
+fn is_cookie_octet(b: u8) -> bool {
+    matches!(b, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn another_cookie_cannot_hide_the_session() {
+        let c = SessionCookie::new("s").host_prefixed(true);
+        let mut h = HeaderMap::new();
+        h.insert(COOKIE, HeaderValue::from_bytes("x=\u{e9}; __Host-s=tok; y=\u{fc}".as_bytes()).unwrap());
+        assert_eq!(c.read(&h).map(|f| f.token).as_deref(), Some("tok"));
+        h.insert(COOKIE, HeaderValue::from_bytes(b"x=\xff\xfe; __Host-s=tok").unwrap());
+        assert_eq!(c.read(&h).map(|f| f.token).as_deref(), Some("tok"));
+    }
+
+    #[test]
+    fn a_token_cannot_add_attributes() {
+        let c = SessionCookie::new("s");
+        for bad in ["a; Domain=evil.example", "a b", "a\r\nSet-Cookie: x=y", "a,b", "\u{e9}"] {
+            assert!(c.set(bad, Expiry::MaxAge(60)).starts_with("s=; Max-Age=60; Path=/; HttpOnly"), "{bad:?}");
+        }
+        for encoding in [crate::token::Encoding::Hex, crate::token::Encoding::Base64Url] {
+            let token = crate::token::random(encoding);
+            assert!(c.set(&token, Expiry::MaxAge(60)).starts_with(&format!("s={token}; ")));
+        }
+    }
 
     fn jan_20_2027() -> i64 {
         1_800_439_200_000 // 2027-01-20T10:00:00Z

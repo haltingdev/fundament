@@ -71,6 +71,9 @@ pub fn same_origin_allowed(method: &Method, headers: &HeaderMap, public_url: Opt
 /// `X-Forwarded-For` (the one the outermost trusted proxy saw); otherwise, or if the header is too short, `peer`.
 ///
 /// The number must be exact: with more hops than there are proxies, the client chooses its address itself.
+///
+/// An entry with a port (`1.2.3.4:5555`, `[::1]:5555`) is returned without it, so that a proxy that adds ports
+/// doesn't make every connection a client of its own. An entry that is no address is returned as it is.
 pub fn client_ip(headers: &HeaderMap, peer: Option<IpAddr>, trust_proxy_hops: usize) -> Option<String> {
     if trust_proxy_hops > 0 {
         let list: Vec<&str> = headers
@@ -82,10 +85,28 @@ pub fn client_ip(headers: &HeaderMap, peer: Option<IpAddr>, trust_proxy_hops: us
             .filter(|s| !s.is_empty())
             .collect();
         if let Some(ip) = list.len().checked_sub(trust_proxy_hops).and_then(|i| list.get(i)) {
-            return Some((*ip).to_string());
+            let address = ip.parse::<IpAddr>().ok().or_else(|| ip.parse::<std::net::SocketAddr>().ok().map(|a| a.ip()));
+            return Some(address.map_or_else(|| (*ip).to_string(), |a| a.to_string()));
         }
     }
     peer.map(|p| p.to_string())
+}
+
+/// The key to throttle a client by: an IPv4 address as it is, of an IPv6 address the /64 prefix, since a client
+/// usually has all of it (an IPv4 address mapped into IPv6 counts as IPv4). Anything that is no address is returned
+/// unchanged.
+pub fn client_key(ip: &str) -> String {
+    match ip.parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        },
+        Ok(IpAddr::V4(v4)) => v4.to_string(),
+        Err(_) => ip.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -142,5 +163,14 @@ mod tests {
         assert_eq!(client_ip(&h, peer, 2).as_deref(), Some("2.2.2.2"));
         assert_eq!(client_ip(&h, peer, 9).as_deref(), Some("10.0.0.1"));
         assert_eq!(client_ip(&HeaderMap::new(), None, 1), None);
+        let ported = headers(&[("x-forwarded-for", "1.2.3.4:5555, [2001:db8::1]:443, 2001:db8::2, not-an-ip")]);
+        let got: Vec<_> = (1..=4).map(|hops| client_ip(&ported, peer, hops).unwrap()).collect();
+        assert_eq!(got, ["not-an-ip", "2001:db8::2", "2001:db8::1", "1.2.3.4"]);
+        assert_eq!(client_key("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::/64");
+        assert_eq!(client_key("2001:db8:1:2::9"), client_key("2001:db8:1:2:ffff::1"));
+        assert_eq!(
+            (client_key("::ffff:1.2.3.4"), client_key("1.2.3.4"), client_key("x")),
+            ("1.2.3.4".into(), "1.2.3.4".into(), "x".into())
+        );
     }
 }
