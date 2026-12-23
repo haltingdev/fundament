@@ -112,7 +112,11 @@ impl FileKeys {
         let (iv, rest) = rest.split_at(12);
         let (tag, ct) = rest.split_at(16);
         let id = std::str::from_utf8(id).map_err(|_| Error::Crypto("bad key id".into()))?;
-        let key = self.get(id).ok_or_else(|| Error::Crypto(format!("file key \"{id}\" is missing")))?;
+        let key = self.get(id).ok_or_else(|| {
+            // The id is read from the file, which somebody else may have written: no line breaks into logs
+            let shown: String = id.chars().take(64).flat_map(char::escape_default).collect();
+            Error::Crypto(format!("file key \"{shown}\" is missing"))
+        })?;
         let mut sealed = Vec::with_capacity(ct.len() + 16);
         sealed.extend_from_slice(ct);
         sealed.extend_from_slice(tag);

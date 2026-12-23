@@ -204,6 +204,11 @@ impl Store {
             KeyHint::Key(id) => Some(Some(id)),
         };
         let mut out: Vec<_> = self.stores.iter().collect();
+        // Recorded as written with a key: never read it without one. Somebody who can write to the bucket could
+        // otherwise put an unencrypted object in its place. (Without any key configured there is nothing to lose.)
+        if matches!(hint, KeyHint::Key(_)) && out.iter().any(|(id, _)| id.is_some()) {
+            out.retain(|(id, _)| id.is_some());
+        }
         if let Some(w) = wanted
             && let Some(i) = out.iter().position(|(id, _)| id.as_deref() == w)
         {
@@ -451,6 +456,29 @@ mod tests {
             assert!(s3(bad, false).is_ok(), "{bad} without SSE-C");
         }
         assert!(matches!(s3("not a url", false), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn an_object_recorded_with_a_key_is_never_read_without_one() {
+        let keys = format!("{},{}", FileKeys::new_spec("k2"), FileKeys::new_spec("k1"));
+        let cfg = |sse: Option<&str>| S3Config {
+            endpoint: "http://127.0.0.1:9".into(),
+            region: "us-east-1".into(),
+            bucket: "b".into(),
+            access_key_id: "a".into(),
+            secret_access_key: "s".into(),
+            prefix: String::new(),
+            sse: sse.map(|s| FileKeys::parse(s, "KEYS").unwrap()),
+        };
+        let store = Store::s3(&cfg(Some(&keys))).unwrap();
+        let ids = |hint| store.candidates(hint).into_iter().map(|(id, _)| id.as_deref()).collect::<Vec<_>>();
+        assert_eq!(ids(KeyHint::Key("k1")), [Some("k1"), Some("k2")]);
+        assert_eq!(ids(KeyHint::Key("gone")), [Some("k2"), Some("k1")]);
+        assert_eq!(ids(KeyHint::Plain), [None, Some("k2"), Some("k1")]);
+        assert_eq!(ids(KeyHint::Unknown), [Some("k2"), Some("k1"), None]);
+        // nothing configured: the one store there is
+        let plain = Store::s3(&cfg(None)).unwrap();
+        assert_eq!(plain.candidates(KeyHint::Key("k1")).len(), 1);
     }
 
     /// Against a real S3 store with SSE-C: `FUNDAMENT_TEST_S3=http://127.0.0.1:9000` (RustFS or MinIO,
