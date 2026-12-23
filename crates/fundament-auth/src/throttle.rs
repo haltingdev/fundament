@@ -19,7 +19,9 @@
 //! ```
 //!
 //! An IPv6 client usually has a whole /64: pass the prefix, not the address. The number of stored keys is capped, so
-//! many addresses at once can't grow memory without bound.
+//! many addresses at once can't grow memory without bound. Keys dropped for the cap are not forgiven: until their
+//! windows end, every key without an entry starts from the highest count that was dropped. Under a flood of new keys
+//! that can leave newcomers fewer attempts, and never gives anybody more.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
@@ -57,6 +59,8 @@ struct Entry {
     count: u32,
     /// Attempts not yet decided
     undecided: u32,
+    /// The part of `count` taken over from forgotten keys when this entry began, not attempts of its own
+    inherited: u32,
     reset_at: Instant,
 }
 
@@ -91,14 +95,38 @@ fn key(kind: Kind, text: &str) -> Key {
 struct Hits {
     entries: HashMap<Key, Entry>,
     next_id: u64,
+    /// What was forgotten to stay under the cap, per kind: the highest count of own attempts among the dropped keys
+    /// and when the last of their windows ends. A key without an entry is taken to have that count until then, so
+    /// making the throttle forget a key does not give it its attempts back.
+    forgotten: [Option<(u32, Instant)>; 2],
+}
+
+fn slot(kind: Kind) -> usize {
+    match kind {
+        Kind::Client => 0,
+        Kind::Subject => 1,
+    }
 }
 
 impl Hits {
-    /// Adds one to a key's count and returns its entry's id. An entry whose window has ended starts over.
+    /// The count a key of this kind without an entry is taken to have, and until when.
+    fn floor(&self, kind: Kind, now: Instant) -> Option<(u32, Instant)> {
+        self.forgotten[slot(kind)].filter(|(_, until)| *until > now)
+    }
+
+    /// Notes that an entry was dropped while it still counted.
+    fn forget(&mut self, kind: Kind, count: u32, reset_at: Instant, now: Instant) {
+        let (floor, until) = self.floor(kind, now).unwrap_or((0, now));
+        self.forgotten[slot(kind)] = Some((floor.max(count), until.max(reset_at)));
+    }
+
+    /// Adds one to a key's count and returns its entry's id. An entry whose window has ended starts over, or where
+    /// keys were forgotten, at what they had.
     fn count(&mut self, key: &Key, undecided: bool, now: Instant, window: Duration) -> u64 {
         if self.entries.get(key).is_none_or(|e| e.reset_at <= now) {
             self.next_id += 1;
-            self.entries.insert(key.clone(), Entry { id: self.next_id, count: 0, undecided: 0, reset_at: now + window });
+            let (count, reset_at) = self.floor(key.0, now).unwrap_or((0, now + window));
+            self.entries.insert(key.clone(), Entry { id: self.next_id, count, undecided: 0, inherited: count, reset_at });
         }
         let e = self.entries.get_mut(key).expect("inserted above");
         e.count = e.count.saturating_add(1);
@@ -197,7 +225,14 @@ impl SignInThrottle {
     }
 
     fn blocked(&self, hits: &Hits, keys: [&Key; 2], now: Instant) -> Duration {
-        keys.into_iter().filter_map(|k| hits.entries.get(k).map(|e| e.blocked(self.max(k.0), now))).max().unwrap_or_default()
+        keys.into_iter()
+            .map(|k| match hits.entries.get(k).filter(|e| e.reset_at > now) {
+                Some(e) => e.blocked(self.max(k.0), now),
+                // no entry: it may have been forgotten
+                None => hits.floor(k.0, now).filter(|(count, _)| *count >= self.max(k.0)).map_or(Duration::ZERO, |(_, until)| until - now),
+            })
+            .max()
+            .unwrap_or_default()
     }
 
     /// Asks for an attempt and counts it, in one step: however many arrive at once, no more than the limit are being
@@ -247,9 +282,11 @@ impl SignInThrottle {
         self.evict(&mut hits, now);
     }
 
-    /// Above the cap: drop ended windows, then keys that aren't blocked (clients before subjects, oldest first),
-    /// blocked ones and undecided attempts only if that is not enough. A tenth of the space is freed at once, so a
-    /// flood doesn't pay for the search with every request.
+    /// Above the cap: drop ended windows, then the keys with the most attempts left (oldest first), blocked ones
+    /// and undecided attempts only if that is not enough. What is dropped is not lost: keys without an entry count
+    /// from the highest count that was dropped (`Hits::forgotten`), so a flood of new keys cannot buy anybody new
+    /// attempts or lift a block. A tenth of the space is freed at once, so a flood doesn't pay for the search with
+    /// every request.
     fn evict(&self, hits: &mut Hits, now: Instant) {
         if hits.entries.len() <= self.options.max_keys {
             return;
@@ -259,14 +296,23 @@ impl SignInThrottle {
         if hits.entries.len() <= self.options.max_keys {
             return;
         }
-        let mut order: Vec<(bool, Kind, Instant, Key)> = hits
+        let mut order: Vec<(bool, std::cmp::Reverse<u32>, Instant, Key)> = hits
             .entries
             .iter()
-            .map(|(k, e)| (e.undecided > 0 || !e.blocked(self.max(k.0), now).is_zero(), k.0, e.reset_at, k.clone()))
+            .map(|(k, e)| {
+                let max = self.max(k.0);
+                (e.undecided > 0 || !e.blocked(max, now).is_zero(), std::cmp::Reverse(max.saturating_sub(e.count)), e.reset_at, k.clone())
+            })
             .collect();
         order.sort_unstable();
         for (.., key) in order.into_iter().take(excess) {
-            hits.entries.remove(&key);
+            if let Some(e) = hits.entries.remove(&key)
+                && e.reset_at > now
+            {
+                // Only its own attempts: what it took over is in the note already. Counting that again would
+                // raise the note with every round of a flood until no new key could sign in at all.
+                hits.forget(key.0, e.count - e.inherited.min(e.count), e.reset_at, now);
+            }
         }
     }
 
@@ -277,7 +323,9 @@ impl SignInThrottle {
 
     /// Forget everything (e.g. when a test server resets its state).
     pub fn clear(&self) {
-        self.lock().entries.clear();
+        let mut hits = self.lock();
+        hits.entries.clear();
+        hits.forgotten = [None; 2];
     }
 
     /// Number of stored keys (tests, metrics).
@@ -392,6 +440,51 @@ mod tests {
         assert!(t.blocked_for_at("blocked@x", "9.9.9.9", t0) > Duration::ZERO, "a block survives a flood");
         drop(open);
         assert_eq!(t.lock().entries[&key(Kind::Subject, "open@x")].count, 1, "and so does an undecided attempt");
+    }
+
+    /// Filling the throttle with new keys must not buy attempts: neither for an account with failures, nor for a
+    /// blocked one, nor for the clients that flood.
+    #[test]
+    fn a_flood_of_keys_gives_nobody_new_attempts() {
+        let t = SignInThrottle::new(ThrottleOptions { max_keys: 100, ..Default::default() });
+        let t0 = Instant::now();
+        for _ in 0..4 {
+            t.fail_at("victim@x", "1.1.1.1", t0);
+        }
+        for _ in 0..5 {
+            t.fail_at("blocked@x", "1.1.1.2", t0);
+        }
+        // many accounts with as many failures as the victim, from clients that stay below their limit
+        for i in 0..2000 {
+            t.fail_at(&format!("s{}@x", i / 4), &format!("10.0.{}.{}", i / 250, i % 250), t0 + Duration::from_secs(1));
+            assert!(t.len() <= 100);
+        }
+        let later = t0 + Duration::from_secs(2);
+        assert!(t.blocked_for_at("blocked@x", "9.9.9.9", later) > Duration::ZERO, "the block holds");
+        // the victim had one attempt left, and has no more than that
+        drop(t.attempt_at("victim@x", "9.9.9.9", later));
+        assert!(t.attempt_at("victim@x", "9.9.9.8", later).is_err());
+        // once the windows have ended, everything starts over
+        let next = t0 + Duration::from_secs(16 * 60);
+        for i in 0..4 {
+            drop(t.attempt_at("victim@x", &format!("9.9.8.{i}"), next).expect("a new window"));
+        }
+    }
+
+    /// Blocks and attempts being checked are dropped last; if they have to go, keys without an entry stay blocked
+    #[test]
+    fn a_dropped_block_is_not_lifted() {
+        let t = SignInThrottle::new(ThrottleOptions { max_keys: 20, ..Default::default() });
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            t.fail_at("blocked@x", "1.1.1.1", t0);
+        }
+        let held: Vec<_> = (0..40).map(|i| t.attempt_at(&format!("s{i}@x"), &format!("10.0.0.{i}"), t0 + Duration::from_secs(1))).collect();
+        assert!(t.len() <= 20);
+        for a in held.into_iter().flatten() {
+            a.cancel();
+        }
+        assert!(t.blocked_for_at("blocked@x", "9.9.9.9", t0 + Duration::from_secs(2)) > Duration::ZERO);
     }
 
     #[test]
