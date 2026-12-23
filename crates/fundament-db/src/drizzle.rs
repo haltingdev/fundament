@@ -5,7 +5,10 @@
 //!   separated by `--> statement-breakpoint`.
 //! - Record: table `__drizzle_migrations` with `hash` = SHA-256 (hex) of the file and `created_at` = `when`.
 //! - New is every migration whose `when` is later than the latest recorded `created_at`; all of them run in
-//!   one transaction.
+//!   one transaction. An older one that was never recorded does not run; [`Migrations::run`] logs a warning and
+//!   [`Migrations::skipped`] lists them.
+//! - A migration with `PRAGMA foreign_keys=OFF` (a table rebuild) runs with foreign keys off, as it asks, and
+//!   is refused if it leaves rows that refer to nothing.
 //!
 //! An older service against a newer database finds nothing later than the latest record and starts as is.
 
@@ -42,6 +45,14 @@ pub struct Migration {
 }
 
 impl Migration {
+    /// Whether a statement is `PRAGMA foreign_keys=OFF`, as Drizzle Kit writes before it rebuilds a table.
+    fn turns_foreign_keys_off(&self) -> bool {
+        self.statements.iter().any(|s| {
+            let s: String = s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+            ["pragmaforeign_keys=off", "pragmaforeign_keys=0", "pragmaforeign_keys=false"].iter().any(|p| s.contains(p))
+        })
+    }
+
     /// A migration from its parts, for migrations embedded with `include_str!`.
     pub fn new(tag: impl Into<String>, when: i64, sql: &str) -> Self {
         Self {
@@ -119,13 +130,32 @@ impl Migrations {
             r#"CREATE TABLE IF NOT EXISTS "__drizzle_migrations" (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at numeric)"#,
         )
         .await?;
+        // A migration that rebuilds a table turns foreign keys off first, and SQLite ignores that inside a
+        // transaction: dropping the old table would delete the rows that refer to it (`ON DELETE CASCADE`). So it
+        // is done here, before the transaction, and undone after it.
+        let rebuilds = self.pending(conn).await?.iter().any(|m| m.turns_foreign_keys_off());
+        let enforced: i64 = sqlx::query_scalar("PRAGMA foreign_keys").fetch_one(&mut *conn).await?;
+        if rebuilds && enforced != 0 {
+            conn.execute("PRAGMA foreign_keys = OFF").await?;
+        }
+        let result = self.apply(conn, rebuilds).await;
+        if rebuilds && enforced != 0 {
+            // also after a failure: the connection goes back to the pool
+            conn.execute("PRAGMA foreign_keys = ON").await?;
+        }
+        result
+    }
+
+    async fn apply(&self, conn: &mut SqliteConnection, check_foreign_keys: bool) -> crate::Result<usize> {
         // The write lock first, then the look and the work: nobody can migrate in between
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         let pending = self.pending(&mut tx).await?;
+        self.warn_about_skipped(&mut tx).await?;
         if pending.is_empty() {
             tx.commit().await?;
             return Ok(0);
         }
+        let broken_before = if check_foreign_keys { broken_references(&mut tx).await? } else { 0 };
         for m in &pending {
             for stmt in m.statements.iter().filter(|s| !s.trim().is_empty()) {
                 // the service's own migration files
@@ -139,10 +169,45 @@ impl Migrations {
                 .execute(&mut *tx)
                 .await?;
         }
+        if check_foreign_keys {
+            // With foreign keys off nothing was checked: look now, before it is final
+            let broken = broken_references(&mut tx).await?;
+            if broken > broken_before {
+                let tag = pending.last().map_or_else(String::new, |m| m.tag.clone());
+                let source = sqlx::Error::Protocol(format!("{} rows refer to rows that are gone", broken - broken_before));
+                return Err(crate::Error::Migration { tag, source });
+            }
+        }
         tx.commit().await?;
         tracing::info!(count = pending.len(), last = %pending.last().map_or("", |m| m.tag.as_str()), "migrated");
         Ok(pending.len())
     }
+
+    /// A migration older than the latest recorded one that was never recorded does not run (as with drizzle): this
+    /// happens when two branches each added one and the later was released first. It must not pass unnoticed.
+    async fn warn_about_skipped(&self, conn: &mut SqliteConnection) -> crate::Result<()> {
+        let recorded: Vec<(Option<i64>,)> = sqlx::query_as(r#"SELECT created_at FROM "__drizzle_migrations""#).fetch_all(conn).await?;
+        let recorded: std::collections::HashSet<i64> = recorded.into_iter().filter_map(|r| r.0).collect();
+        let Some(last) = recorded.iter().max() else { return Ok(()) };
+        for m in self.list.iter().filter(|m| m.when < *last && !recorded.contains(&m.when)) {
+            tracing::warn!(tag = %m.tag, "migration is older than the latest applied one and was never applied: it will not run");
+        }
+        Ok(())
+    }
+
+    /// The migrations that [`Self::run`] will never apply to this database, because a later one is recorded and
+    /// they are not (see the warning it logs). For a health check or a test.
+    pub async fn skipped(&self, pool: &SqlitePool) -> crate::Result<Vec<&Migration>> {
+        let recorded: Vec<(Option<i64>,)> = sqlx::query_as(r#"SELECT created_at FROM "__drizzle_migrations""#).fetch_all(pool).await?;
+        let recorded: std::collections::HashSet<i64> = recorded.into_iter().filter_map(|r| r.0).collect();
+        let Some(last) = recorded.iter().max() else { return Ok(Vec::new()) };
+        Ok(self.list.iter().filter(|m| m.when < *last && !recorded.contains(&m.when)).collect())
+    }
+}
+
+/// Rows whose foreign key points nowhere.
+async fn broken_references(conn: &mut SqliteConnection) -> crate::Result<usize> {
+    Ok(sqlx::query("PRAGMA foreign_key_check").fetch_all(conn).await?.len())
 }
 
 /// Number of recorded migrations and the `created_at` of the latest, e.g. for a health check.
@@ -253,6 +318,59 @@ mod tests {
         let m =
             Migrations { list: vec![Migration::new("0000_commits", 1, "CREATE TABLE a (id integer);--> statement-breakpoint\nCOMMIT;")] };
         assert!(m.run(&pool).await.is_err());
+    }
+
+    /// What Drizzle Kit writes to change a column: the rows that refer to the table must survive
+    #[tokio::test]
+    async fn a_table_rebuild_keeps_the_rows_that_refer_to_it() {
+        let dir = std::env::temp_dir().join(format!("fundament-db-drizzle-rebuild-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pool = crate::open(&dir.join("a.db"), &PoolOptions { max_connections: 1, ..PoolOptions::default() }).await.unwrap();
+        let init = "CREATE TABLE parent (id integer PRIMARY KEY, name text);--> statement-breakpoint
+            CREATE TABLE child (id integer PRIMARY KEY, parent_id integer NOT NULL REFERENCES parent(id) ON DELETE CASCADE);--> statement-breakpoint
+            INSERT INTO parent VALUES (1, 'a');--> statement-breakpoint
+            INSERT INTO child VALUES (1, 1), (2, 1), (3, 1);";
+        let rebuild = |copy: &str| {
+            format!(
+                "PRAGMA foreign_keys=OFF;--> statement-breakpoint
+                CREATE TABLE __new_parent (id integer PRIMARY KEY, name text NOT NULL);--> statement-breakpoint
+                {copy}--> statement-breakpoint
+                DROP TABLE parent;--> statement-breakpoint
+                ALTER TABLE __new_parent RENAME TO parent;--> statement-breakpoint
+                PRAGMA foreign_keys=ON;"
+            )
+        };
+        let mut m = Migrations { list: vec![Migration::new("0000_init", 1, init)] };
+        m.run(&pool).await.unwrap();
+        let children = || async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM child").fetch_one(&pool).await.unwrap() };
+
+        // a rebuild that loses the parent is refused, and nothing of it stays
+        m.list.push(Migration::new("0001_loses", 2, &rebuild("SELECT 1;")));
+        let err = m.run(&pool).await.unwrap_err().to_string();
+        assert!(err.contains("0001_loses") && err.contains("3 rows refer to rows that are gone"), "{err}");
+        assert_eq!((children().await, applied(&pool).await.unwrap().0), (3, 1));
+
+        m.list[1] = Migration::new("0001_rebuild", 2, &rebuild("INSERT INTO __new_parent SELECT id, name FROM parent;"));
+        assert_eq!(m.run(&pool).await.unwrap(), 1);
+        assert_eq!(children().await, 3);
+        // and the connection enforces foreign keys again
+        let on: i64 = sqlx::query_scalar("PRAGMA foreign_keys").fetch_one(&pool).await.unwrap();
+        assert_eq!(on, 1);
+        assert!(sqlx::query("INSERT INTO child VALUES (9, 99)").execute(&pool).await.is_err());
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_older_migration_that_never_ran_is_reported() {
+        let pool = open_memory(&PoolOptions::default()).await.unwrap();
+        let mut m = two();
+        m.run(&pool).await.unwrap();
+        assert!(m.skipped(&pool).await.unwrap().is_empty());
+        m.list.insert(1, Migration::new("0001_from_a_branch", 1500, "CREATE TABLE c (id integer);"));
+        assert_eq!(m.run(&pool).await.unwrap(), 0);
+        let skipped: Vec<_> = m.skipped(&pool).await.unwrap().into_iter().map(|m| m.tag.clone()).collect();
+        assert_eq!(skipped, ["0001_from_a_branch"]);
     }
 
     #[test]
