@@ -3,6 +3,9 @@
 //! During a release the old and the new process run side by side for a moment. Only the holder of a
 //! **lease** (a row in a table of the application's) runs jobs. It renews the lease every few seconds
 //! and gives it up when it stops; if it dies, another process takes over once the lease has expired.
+//! A holder that cannot renew (the database is locked or gone for a while) knows from its own clock
+//! when its lease has run out, and starts no job from then on until it has the lease again. A run that
+//! is already going is not interrupted.
 //!
 //! The lease table has three text columns, `name` (primary key), `holder` and `expires_at`. Times are
 //! ISO 8601 in UTC with milliseconds (`2026-12-21T10:00:00.000Z`), the format of JavaScript's
@@ -117,7 +120,22 @@ struct State {
     started: bool,
     stopping: bool,
     leader: bool,
+    /// When the lease this process last took or renewed runs out, by its own clock. Measured from
+    /// before the statement was sent, so it is never later than the time in the table.
+    held_until: Option<Instant>,
     last_ok: HashMap<String, bool>,
+}
+
+impl State {
+    /// Does this process hold the lease at `now`? A lease that ran out without being renewed is given
+    /// up here: another process may have taken it.
+    fn leads(&mut self, now: Instant) -> bool {
+        if self.leader && self.held_until.is_none_or(|until| now >= until) {
+            self.leader = false;
+            tracing::warn!("scheduler: lease ran out before it could be renewed, no jobs until it is back");
+        }
+        self.leader
+    }
 }
 
 struct Inner {
@@ -149,7 +167,7 @@ impl Scheduler {
                 renew_every,
                 jobs,
                 busy,
-                state: Mutex::new(State { started: false, stopping: false, leader: false, last_ok: HashMap::new() }),
+                state: Mutex::new(State { started: false, stopping: false, leader: false, held_until: None, last_ok: HashMap::new() }),
                 running: Mutex::new(JoinSet::new()),
                 loops: Mutex::new(JoinSet::new()),
             }),
@@ -209,9 +227,10 @@ impl Scheduler {
 
     /// Started, leader, failing jobs.
     pub fn status(&self) -> Status {
-        let s = self.inner.state.lock().expect("scheduler state");
+        let mut s = self.inner.state.lock().expect("scheduler state");
+        let leader = s.leads(Instant::now());
         let failing = self.inner.jobs.iter().filter(|j| s.last_ok.get(&j.name) == Some(&false)).map(|j| j.name.clone()).collect();
-        Status { started: s.started, leader: s.leader, failing }
+        Status { started: s.started, leader, failing }
     }
 
     /// Runs one job now and waits for it, whether or not this process holds the lease (tests, tools).
@@ -225,11 +244,14 @@ impl Scheduler {
         if self.inner.state.lock().expect("scheduler state").stopping {
             return;
         }
+        let asked = Instant::now();
         let now = match self.inner.lease.acquire(&self.inner.pool).await {
             Ok(now) => now,
             Err(err) => {
-                // e.g. the database briefly locked: try again next time
+                // e.g. the database briefly locked: try again next time. Until the lease runs out
+                // this process still holds it.
                 tracing::warn!(%err, "scheduler: lease not renewed");
+                self.inner.state.lock().expect("scheduler state").leads(Instant::now());
                 return;
             }
         };
@@ -238,7 +260,10 @@ impl Scheduler {
             if s.stopping {
                 return;
             }
-            let was = std::mem::replace(&mut s.leader, now);
+            // what it was before this answer: a lease that ran out in between was lost
+            let was = s.leads(asked);
+            s.leader = now;
+            s.held_until = now.then(|| asked + self.inner.lease.ttl);
             match (was, now) {
                 (false, true) => true,
                 (true, false) => {
@@ -258,8 +283,8 @@ impl Scheduler {
 
     fn run_if_leader(&self, i: usize) {
         {
-            let s = self.inner.state.lock().expect("scheduler state");
-            if !s.leader || s.stopping {
+            let mut s = self.inner.state.lock().expect("scheduler state");
+            if s.stopping || !s.leads(Instant::now()) {
                 return;
             }
         }
@@ -347,6 +372,42 @@ mod tests {
         assert_eq!(holder, "c");
         assert_eq!(expires.len(), "2026-12-21T10:00:00.000Z".len());
         assert!(expires.ends_with('Z') && expires.as_bytes()[10] == b'T' && expires.as_bytes()[19] == b'.');
+    }
+
+    #[tokio::test]
+    async fn a_lease_that_cannot_be_renewed_runs_out() {
+        let pool = pool().await;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let r = runs.clone();
+        let job = Job::new("count", Duration::from_millis(20), move || {
+            let r = r.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+        let short = Lease::new("job_leases", "scheduler", "a", Duration::from_millis(300));
+        let s = Scheduler::new(pool.clone(), short, Duration::from_millis(50), vec![job]);
+        s.start().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(s.status().leader && runs.load(Ordering::SeqCst) > 1);
+
+        // renewing fails from here on, as with a database that stays locked
+        sqlx::query("ALTER TABLE job_leases RENAME TO away").execute(&pool).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(s.status().leader, "the lease it has is still good");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!s.status().leader, "run out by its own clock");
+        let then = runs.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), then, "no runs without the lease");
+
+        // back: it takes the lease again and goes on
+        sqlx::query("ALTER TABLE away RENAME TO job_leases").execute(&pool).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(s.status().leader);
+        assert!(runs.load(Ordering::SeqCst) > then);
+        s.stop(Duration::from_secs(1)).await;
     }
 
     #[tokio::test]
