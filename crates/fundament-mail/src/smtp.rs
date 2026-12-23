@@ -175,7 +175,8 @@ pub struct OutgoingMail {
 }
 
 fn mailbox(a: &str) -> Result<Mailbox, MailError> {
-    a.parse().map_err(|e| MailError::Invalid(format!("bad address {a:?}: {e}")))
+    // without the address: errors are logged and shown
+    a.parse().map_err(|e| MailError::Invalid(format!("bad address: {e}")))
 }
 
 impl OutgoingMail {
@@ -257,8 +258,18 @@ pub fn transport(config: &SmtpConfig) -> Result<AsyncSmtpTransport<Tokio1Executo
 /// Send one mail.
 pub async fn send(config: &SmtpConfig, mail: &OutgoingMail) -> Result<(), MailError> {
     let msg = mail.to_message()?;
-    transport(config)?.send(msg).await.map(|_| ()).map_err(smtp_error)
+    let transport = transport(config)?;
+    // The transport's timeout is per command, and a mail takes a dozen of them: a slow server must not keep one
+    // mail longer than an outbox holds its claim, or a second process sends it again
+    match tokio::time::timeout(SEND_TIMEOUT, transport.send(msg)).await {
+        Ok(sent) => sent.map(|_| ()).map_err(smtp_error),
+        Err(_) => Err(MailError::Connect(format!("smtp: no answer to the whole mail within {} s", SEND_TIMEOUT.as_secs()))),
+    }
 }
+
+/// The longest [`send`] works on one mail. Shorter than the default claim of an outbox
+/// ([`crate::outbox::RetryPolicy`]).
+pub const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4 * 60);
 
 /// Connect, EHLO and log in without sending.
 pub async fn check(config: &SmtpConfig) -> Result<(), MailError> {
@@ -271,9 +282,12 @@ pub async fn check(config: &SmtpConfig) -> Result<(), MailError> {
 
 fn smtp_error(e: lettre::transport::smtp::Error) -> MailError {
     let text = e.to_string();
-    // 535 = authentication failed; lettre reports it as permanent. A 4xx is never one: its text may contain
-    // the digits by chance (a queue id), and "temporary authentication failure" is worth another try
-    if !e.is_transient() && (text.contains("535") || text.to_ascii_lowercase().contains("authentication")) {
+    // By the reply code, never by the text: that names recipients and queue ids ("user535@…", "DMARC
+    // authentication failed") and would make a refused recipient look like a broken login. 530 = login required,
+    // 534 = mechanism too weak, 535 = wrong login, 538 = encryption required for the login. A 4xx is never one:
+    // "temporary authentication failure" is worth another try.
+    let login_refused = e.status().is_some_and(|code| matches!(code.to_string().as_str(), "530" | "534" | "535" | "538"));
+    if login_refused {
         MailError::Auth(format!("smtp: {text}"))
     } else if e.is_permanent() {
         MailError::Rejected(format!("smtp: {text}"))
@@ -340,6 +354,18 @@ mod tests {
         assert!(err(send(&refusing("451 4.3.0 try later, id 4F535A").await, &base()).await).is_temporary());
         assert!(matches!(err(send(&refusing("550 5.7.1 no").await, &base()).await), MailError::Rejected(_)));
         assert!(matches!(err(send(&refusing("535 5.7.8 bad login").await, &base()).await), MailError::Auth(_)));
+        // a refused recipient or mail is not a refused login, whatever the text says
+        for reply in [
+            "550 5.1.1 <user535@example.org>: Recipient address rejected",
+            "550 5.7.26 DMARC authentication failed",
+            "554 5.7.1 rejected, id 1535AB",
+        ] {
+            assert!(matches!(err(send(&refusing(reply).await, &base()).await), MailError::Rejected(_)), "{reply}");
+        }
+        assert!(err(send(&refusing("454 4.7.0 Temporary authentication failure").await, &base()).await).is_temporary());
+        let mut bad = base();
+        bad.to = vec!["someone@@example.org".into()];
+        assert!(!err(send(&refusing("250 ok").await, &bad).await).to_string().contains("someone"), "no address in the error");
     }
 
     #[test]

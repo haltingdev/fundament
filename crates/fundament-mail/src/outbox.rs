@@ -74,7 +74,9 @@ impl Drop for Running<'_> {
     fn drop(&mut self) {
         // After a regular end the next run may already be going: leave its state alone
         if !self.ended {
-            self.flusher.state.lock().expect("flusher lock").0 = false;
+            let mut s = self.flusher.state.lock().expect("flusher lock");
+            // Not running, and asked for again: whoever waited cannot know how far this run got
+            *s = (false, true);
         }
         self.flusher.done.notify_waiters();
     }
@@ -92,6 +94,7 @@ impl Flusher {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
+        let mut asked = false;
         loop {
             // registered before looking, so a run ending in between is not missed
             let notified = self.done.notified();
@@ -100,17 +103,21 @@ impl Flusher {
             {
                 let mut s = self.state.lock().expect("flusher lock");
                 if !s.0 {
+                    if asked && !s.1 {
+                        // a whole run since we asked, and none left
+                        return;
+                    }
+                    // Nobody at it, or the run was dropped before it got to our work: ours now
                     s.0 = true;
                     break;
                 }
-                s.1 = true;
+                if !asked {
+                    s.1 = true;
+                    asked = true;
+                }
+                // Otherwise the run going on began after we asked (another waiter took over): wait for its end
             }
             notified.await;
-            let s = self.state.lock().expect("flusher lock");
-            // Still asked for and nobody at it: the run was dropped before it got to our work
-            if s.0 || !s.1 {
-                return;
-            }
         }
         let mut running = Running { flusher: self, ended: false };
         loop {
@@ -172,6 +179,43 @@ mod tests {
         hanging.abort();
         tokio::time::timeout(Duration::from_secs(5), waiter).await.expect("not stuck").unwrap();
         assert_eq!(runs.load(Ordering::SeqCst), 1, "the waiting caller did the work");
+        assert!(!f.is_running());
+    }
+
+    /// The run a waiter asked for is dropped halfway: the waiter does the work, and a second waiter returns only
+    /// when that is over
+    #[tokio::test]
+    async fn a_dropped_rerun_is_done_by_a_waiter() {
+        let f = Arc::new(Flusher::new());
+        let (runs, gate) = (Arc::new(AtomicU32::new(0)), Arc::new(tokio::sync::Semaphore::new(0)));
+        let caller = |f: Arc<Flusher>, runs: Arc<AtomicU32>, gate: Arc<tokio::sync::Semaphore>| {
+            tokio::spawn(async move {
+                f.run(|| async {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    gate.acquire().await.unwrap().forget();
+                })
+                .await
+            })
+        };
+        let first = caller(f.clone(), runs.clone(), gate.clone());
+        while runs.load(Ordering::SeqCst) < 1 {
+            tokio::task::yield_now().await;
+        }
+        let (b, c) = (caller(f.clone(), runs.clone(), gate.clone()), caller(f.clone(), runs.clone(), gate.clone()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        gate.add_permits(1); // the first run ends, its rerun for b and c begins
+        while runs.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        first.abort(); // and is dropped halfway
+        while runs.load(Ordering::SeqCst) < 3 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!b.is_finished() && !c.is_finished(), "one of them works, the other waits for it");
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), async { (b.await.unwrap(), c.await.unwrap()) }).await.expect("not stuck");
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
         assert!(!f.is_running());
     }
 
