@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "fundament-auth"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -586,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "fundament-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "axum",
  "fundament-auth",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "fundament-db"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "hex",
  "serde",
@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "fundament-files"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "fundament-mail"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "lettre",
  "tokio",
