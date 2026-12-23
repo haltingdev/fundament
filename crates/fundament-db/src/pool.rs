@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteLockingMode, SqlitePoolOptions, SqliteSynchronous};
@@ -56,14 +56,36 @@ pub async fn open(path: &Path, options: &PoolOptions) -> crate::Result<SqlitePoo
         .synchronous(synchronous(options.synchronous))
         .foreign_keys(options.foreign_keys)
         .busy_timeout(options.busy_timeout);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(options.max_connections.max(1))
-        .min_connections(1)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(connect)
-        .await?;
-    Ok(pool)
+    // Two processes that open a new file at the same moment both switch it to WAL. SQLite refuses the loser at once,
+    // without waiting for the busy timeout, so the wait is done here.
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(20);
+    loop {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(options.max_connections.max(1))
+            .min_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect_with(connect.clone())
+            .await;
+        match pool {
+            Ok(pool) => return Ok(pool),
+            Err(err) if is_busy(&err) && started.elapsed() < options.busy_timeout => {
+                tracing::debug!(%err, "database busy while opening, trying again");
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_millis(250));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+/// Is this SQLite saying that another connection is in the way (`SQLITE_BUSY`, `SQLITE_LOCKED` and their extended
+/// codes)? Then waiting helps.
+pub(crate) fn is_busy(err: &sqlx::Error) -> bool {
+    let Some(db) = err.as_database_error() else { return false };
+    // the primary code is the low byte of an extended one
+    db.code().and_then(|c| c.parse::<u32>().ok()).is_some_and(|c| matches!(c & 0xff, 5 | 6)) || db.message().contains("database is locked")
 }
 
 /// A fresh in-memory database, for tests. One connection: each in-memory connection would be its own database.
@@ -77,6 +99,48 @@ pub async fn open_memory(options: &PoolOptions) -> crate::Result<SqlitePool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Many openers of one new file at once: each switches it to WAL, and none may fail
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn opening_a_new_file_together_does_not_fail() {
+        let dir = std::env::temp_dir().join(format!("fundament-db-open-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for round in 0..40 {
+            let file = dir.join(format!("{round}.db"));
+            let opens: Vec<_> = (0..8)
+                .map(|_| {
+                    let file = file.clone();
+                    tokio::spawn(async move { open(&file, &PoolOptions { max_connections: 1, ..PoolOptions::default() }).await })
+                })
+                .collect();
+            for o in opens {
+                let pool = o.await.unwrap().unwrap_or_else(|e| panic!("round {round}: {e}"));
+                let (mode,): (String,) = sqlx::query_as("PRAGMA journal_mode").fetch_one(&pool).await.unwrap();
+                assert_eq!(mode, "wal");
+                pool.close().await;
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn busy_is_told_from_other_errors() {
+        let dir = std::env::temp_dir().join(format!("fundament-db-busy-{}", std::process::id()));
+        let quick = PoolOptions { busy_timeout: Duration::from_millis(1), ..PoolOptions::default() };
+        let (a, b) = (open(&dir.join("a.db"), &quick).await.unwrap(), open(&dir.join("a.db"), &quick).await.unwrap());
+        let mut held = a.acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *held).await.unwrap();
+        let busy = sqlx::query("BEGIN IMMEDIATE").execute(&b).await.unwrap_err();
+        assert!(is_busy(&busy), "{busy}");
+        let other = sqlx::query("SELECT * FROM missing").execute(&b).await.unwrap_err();
+        assert!(!is_busy(&other), "{other}");
+        assert!(!is_busy(&sqlx::Error::PoolTimedOut));
+        sqlx::query("ROLLBACK").execute(&mut *held).await.unwrap();
+        drop(held);
+        a.close().await;
+        b.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[tokio::test]
     async fn file_pool_uses_wal_and_busy_timeout() {
