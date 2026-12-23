@@ -1,0 +1,21 @@
+[package]
+name = "fundament-mail"
+description = "Sending mail over SMTP, mailers for tests and development, and the retry policy of an outbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lettre.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
+
+[lints]
+workspace = true

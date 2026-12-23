@@ -1,0 +1,69 @@
+[workspace]
+resolver = "3"
+members = ["crates/fundament-core", "crates/fundament-db", "crates/fundament-auth", "crates/fundament-mail", "crates/fundament-files"]
+
+[workspace.package]
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/haltingdev/fundament"
+publish = false
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+futures = "0.3"
+hmac = "0.12"
+# The same hyper as in axum, for the settings axum::serve does not offer
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+jiff = { version = "1", default-features = false, features = ["std"] }
+rand = "0.8"
+scrypt = { version = "0.11", default-features = false }
+sha1 = "0.10"
+subtle = "2"
+hex = "0.4"
+infer = "0.19"
+# ring and bundled roots: no system certificates or C toolchain beyond cc needed in the image
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
+# 0.14 for quick-xml 0.42 (RUSTSEC-2026-0194/0195 in 0.39); it sets the workspace MSRV to 1.95
+object_store = { version = "0.14", features = ["aws"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate"] }
+thiserror = "2"
+tower-service = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+mem_forget = "warn"
+undocumented_unsafe_blocks = "warn"
+# Every exception says why.
+allow_attributes_without_reason = "warn"
+# A panic ends a request, or with panic = "abort" the whole service: return
+# an error, or `expect` with why it can't happen. Tests may (clippy.toml).
+unwrap_used = "warn"
+
+# scrypt costs seconds in an unoptimised build; tests hash passwords
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3

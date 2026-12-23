@@ -1,0 +1,16 @@
+# Dependencies must stay usable by projects under any licence (AGPL as well as closed).
+[licenses]
+# 0BSD: quoted_printable (lettre, mail bodies); CDLA-Permissive-2.0: webpki-roots (the Mozilla root list) for SMTP TLS
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CC0-1.0", "0BSD", "CDLA-Permissive-2.0"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+
+[advisories]
+yanked = "deny"
+ignore = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

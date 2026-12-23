@@ -1,0 +1,41 @@
+[package]
+name = "fundament-core"
+description = "Errors, configuration, logging, health and graceful serving for axum services"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower-service.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+sqlx = { workspace = true, optional = true }
+
+[features]
+default = []
+# `From<sqlx::Error> for ApiError`
+sqlx = ["dep:sqlx"]
+
+[dev-dependencies]
+# For the examples in README.md (doc tests, see lib.rs)
+fundament-auth = { path = "../fundament-auth" }
+fundament-db = { path = "../fundament-db" }
+fundament-files = { path = "../fundament-files" }
+fundament-mail = { path = "../fundament-mail" }
+tokio = { workspace = true, features = ["io-util"] }
+
+[package.metadata.cargo-machete]
+# used by the examples in README.md only
+ignored = ["fundament-auth", "fundament-db", "fundament-files", "fundament-mail"]
+
+[lints]
+workspace = true

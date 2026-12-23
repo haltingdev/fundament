@@ -1,0 +1,8 @@
+# The Rust version for local work and CI. Pinned so a new release's lints
+# can't turn CI red without a code change. Services that use the crates pick
+# their own (at least `rust-version` in Cargo.toml).
+# To move on: change it, run `scripts/ci.sh`, fix what clippy says.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

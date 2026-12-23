@@ -1,0 +1,8 @@
+# Secret scan (scripts/ci.sh secrets, and the pre-commit hook): the default
+# rules. Exceptions name exact values and say why.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "RFC 6238 appendix B test secret, base32 of 12345678901234567890"
+regexes = ['''^GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ$''']

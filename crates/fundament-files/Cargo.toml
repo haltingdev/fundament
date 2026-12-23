@@ -1,0 +1,30 @@
+[package]
+name = "fundament-files"
+description = "File storage (local, memory or S3 with SSE-C), app-side encryption, uploads with limits and type checks, virus scanning over clamd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures.workspace = true
+infer.workspace = true
+object_store.workspace = true
+rand.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net", "time"] }
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

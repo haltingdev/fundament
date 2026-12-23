@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# What most often turns CI red; the tests stay in CI.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+# The output is collected and shown only on failure. Written directly, a
+# reader that stops early (`git push | head`) could end the check and let
+# the push through.
+trap '' PIPE
+status=0
+output="$(scripts/ci.sh fmt clippy 2>&1)" || status=$?
+if [ "$status" -ne 0 ]; then
+  printf '%s\n' "$output" "pre-push: scripts/ci.sh fmt clippy failed" >&2 || true
+fi
+exit "$status"
