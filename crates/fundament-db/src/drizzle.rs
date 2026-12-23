@@ -26,6 +26,9 @@ struct JournalEntry {
     when: i64,
 }
 
+/// How long [`Migrations::run`] waits for another process that holds the write lock, on top of the busy timeout.
+pub const MIGRATION_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// One migration.
 #[derive(Debug, Clone)]
 pub struct Migration {
@@ -88,22 +91,39 @@ impl Migrations {
         Ok(self.list.iter().filter(|m| last.is_none_or(|l| l < m.when)).collect())
     }
 
-    /// Apply the new migrations. Returns how many ran. Processes that start at the same time wait for each
-    /// other (at most the busy timeout), and each migration runs once.
+    /// Apply the new migrations. Returns how many ran. Looking for new ones and applying them is one write
+    /// transaction, so of processes that start at the same time one migrates and the others find nothing left.
+    /// They wait for it, also longer than the busy timeout (at most [`MIGRATION_WAIT`]): a migration may take
+    /// its time, and a second process must not fail to start because of it.
+    ///
+    /// A migration must not end the transaction itself (`COMMIT`, `ROLLBACK`): then the rest is not atomic,
+    /// and this returns an error at the end.
     pub async fn run(&self, pool: &SqlitePool) -> crate::Result<usize> {
         let mut conn = pool.acquire().await?;
+        let started = std::time::Instant::now();
+        loop {
+            match self.run_once(&mut conn).await {
+                Err(crate::Error::Sqlx(err)) if crate::pool::is_busy(&err) && started.elapsed() < MIGRATION_WAIT => {
+                    tracing::debug!(%err, "database busy before migrating, another process may be migrating");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// One attempt; `Error::Sqlx` with a busy database only before anything was applied.
+    async fn run_once(&self, conn: &mut SqliteConnection) -> crate::Result<usize> {
+        // On its own, so that the record exists (and is empty) also after a migration that failed
         conn.execute(
             r#"CREATE TABLE IF NOT EXISTS "__drizzle_migrations" (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at numeric)"#,
         )
         .await?;
-        if self.pending(&mut conn).await?.is_empty() {
-            return Ok(0);
-        }
-        // Take the write lock, then look again: another process may have migrated since, and running a
-        // migration twice can change data twice
+        // The write lock first, then the look and the work: nobody can migrate in between
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         let pending = self.pending(&mut tx).await?;
         if pending.is_empty() {
+            tx.commit().await?;
             return Ok(0);
         }
         for m in &pending {
@@ -203,6 +223,36 @@ mod tests {
         a.close().await;
         b.close().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A migration of another process may hold the write lock for longer than the busy timeout
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waits_for_a_writer_longer_than_the_busy_timeout() {
+        let dir = std::env::temp_dir().join(format!("fundament-db-drizzle-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let quick = PoolOptions { busy_timeout: std::time::Duration::from_millis(50), ..PoolOptions::default() };
+        let (a, b) = (crate::open(&dir.join("a.db"), &quick).await.unwrap(), crate::open(&dir.join("a.db"), &quick).await.unwrap());
+        let mut held = a.acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *held).await.unwrap();
+        let waiting = tokio::spawn(async move { two().run(&b).await.map(|n| (n, b)) });
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(!waiting.is_finished(), "still waiting for the lock");
+        sqlx::query("COMMIT").execute(&mut *held).await.unwrap();
+        drop(held);
+        let (n, b) = waiting.await.unwrap().unwrap();
+        assert_eq!((n, applied(&a).await.unwrap()), (2, (2, Some(2000))));
+        a.close().await;
+        b.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A migration that ends the transaction itself is an error, not a silent half
+    #[tokio::test]
+    async fn a_migration_that_commits_is_refused() {
+        let pool = open_memory(&PoolOptions::default()).await.unwrap();
+        let m =
+            Migrations { list: vec![Migration::new("0000_commits", 1, "CREATE TABLE a (id integer);--> statement-breakpoint\nCOMMIT;")] };
+        assert!(m.run(&pool).await.is_err());
     }
 
     #[test]
