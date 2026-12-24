@@ -1,16 +1,16 @@
 name: CI
 
 on:
-  # Only when something changed that is built or checked. README.md counts: its examples are tests.
   push:
     branches: [main]
-    paths: &code
+    # Only when something changed that is built or checked. README.md counts: its examples are tests.
+    paths:
       - "**"
       - "!**/*.md"
       - "!LICENSE-*"
       - "README.md"
+  # Always: main requires these jobs, and a pull request would wait forever for one that a filter skips.
   pull_request:
-    paths: *code
   workflow_dispatch:
 
 permissions:
@@ -37,7 +37,8 @@ jobs:
       - run: scripts/ci.sh test
 
   msrv:
-    name: Builds on the minimum Rust version (1.95)
+    # Without the number: main requires the jobs by name.
+    name: Builds on the minimum Rust version
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
